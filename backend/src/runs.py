@@ -1,7 +1,11 @@
+import json
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, String, Table, Text, and_, func, or_, select
+from sqlalchemy import (JSON, Column, DateTime, ForeignKey, Index, String, Table, Text, and_, func, or_,
+                        select)
+from sqlalchemy.dialects.postgresql import insert
 
 from src.audit import record
 from src.datasets import datasets
@@ -13,22 +17,58 @@ runs = Table(
     Column("dataset_id", ForeignKey(datasets.c.id), index=True, nullable=False),
     Column("author", String(150), nullable=False),
     Column("options", JSON, nullable=False),
+    Column("dedupe_key", String(64)),
     Column("status", String(20), index=True, nullable=False),
     Column("result", JSON),
     Column("error", Text),
     Column("attempt", String(32)),
     Column("lease_until", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Index("ix_runs_dedupe_key", "dedupe_key", unique=True),
 )
 PUBLIC = ("id", "dataset_id", "author", "options", "status", "result", "error", "created_at")
 
 
+def run_key(dataset_id, options):
+    canonical = json.dumps(options, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(f"{dataset_id}:{canonical}".encode("utf-8")).hexdigest()
+
+
 def start_run(conn, dataset_id, options, author):
-    run_id = uuid4().hex
-    conn.execute(runs.insert().values(id=run_id, dataset_id=dataset_id,
-                                     options=options, author=author, status="queued"))
-    record(conn, author, "run_queued", run_id)
-    return {"id": run_id, "status": "queued"}
+    """Queue one calculation per dataset and option set.
+
+    Two shifts submitting or retrying the same morning calculation share the
+    dataset checksum, so the run carries a content-derived dedupe key guarded by
+    a unique index. Concurrent submissions collapse onto the queued run instead
+    of producing a second plan for the same morning. A failed run releases its
+    key so the corrected input can be submitted again as a fresh run.
+    """
+    key = run_key(dataset_id, options)
+    for _ in range(2):
+        run_id = uuid4().hex
+        result = conn.execute(
+            insert(runs).on_conflict_do_nothing(index_elements=["dedupe_key"]).values(
+                id=run_id, dataset_id=dataset_id, options=options, author=author,
+                status="queued", dedupe_key=key,
+            ).returning(runs.c.id)
+        )
+        if result.scalar_one_or_none() == run_id:
+            record(conn, author, "run_queued", run_id)
+            return {"id": run_id, "status": "queued", "created": True}
+        existing = conn.execute(
+            select(runs.c.id, runs.c.status).where(runs.c.dedupe_key == key)
+        ).mappings().one_or_none()
+        if existing is None:
+            continue
+        if existing["status"] != "failed":
+            return {"id": existing["id"], "status": existing["status"], "created": False}
+        released = conn.execute(
+            runs.update().where(and_(runs.c.id == existing["id"], runs.c.status == "failed"))
+            .values(dedupe_key=None)
+        ).rowcount
+        if not released:
+            return {"id": existing["id"], "status": existing["status"], "created": False}
+    return {"id": existing["id"], "status": existing["status"], "created": False}
 
 
 def read_run(conn, run_id):

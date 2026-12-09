@@ -1,6 +1,11 @@
 from collections import defaultdict
 from hashlib import sha256
 
+CALIBRATION_SALT = "paperboat-calibration-v1"
+CALIBRATION_FOLDS = 3
+MIN_FIT_WINDOWS = 24
+MIN_CALIBRATION_WINDOWS = 12
+
 
 def validate(row):
     scans, retries = row["scan_count"], row["retry_count"]
@@ -28,12 +33,49 @@ def split_rows(rows, min_scans):
     return candidates, references
 
 
+def _show_digest(show):
+    # Fold membership depends only on the show name, never on how many other
+    # shows happen to be in the file or on their sort position. Appending late
+    # rehearsal records therefore cannot reshuffle the existing calibration set.
+    return sha256(f"{CALIBRATION_SALT}:{show}".encode("utf-8")).digest()
+
+
 def partition(rows):
-    shows = sorted({row["performance"] for row in rows}, key=lambda key: (sha256(key.encode()).digest(), key))
+    """Split reference rows into fitting and calibration shows deterministically.
+
+    Returns (fitting_rows, calibration_rows). Shows are assigned to a fold by a
+    salted hash of their name, so adding another independent show keeps every
+    previously assigned show in the same fold. Missing folds are topped up in
+    digest order only when the configured minimum sample sizes require it.
+    """
+    shows, by_show = [], defaultdict(list)
+    for row in rows:
+        by_show[row["performance"]].append(row)
+    shows = sorted(by_show, key=lambda show: (_show_digest(show), show))
     if len(shows) < 5:
         return [], []
-    calibration_shows = set(shows[::3])
+    calibration = {show for show in shows if _show_digest(show)[0] % CALIBRATION_FOLDS == 0}
+    if not calibration:
+        calibration = {shows[0]}
+
+    def count(selected):
+        return sum(len(by_show[show]) for show in selected)
+
+    for show in shows:
+        if count(calibration) >= MIN_CALIBRATION_WINDOWS:
+            break
+        if show in calibration:
+            continue
+        if count(set(shows) - calibration - {show}) < MIN_FIT_WINDOWS:
+            continue
+        calibration.add(show)
+    while count(calibration) < MIN_CALIBRATION_WINDOWS and set(shows) - calibration:
+        calibration.add(next(show for show in shows if show not in calibration))
+    while count(set(shows) - calibration) < MIN_FIT_WINDOWS and len(calibration) > 1:
+        calibration.discard(max(calibration, key=lambda show: (_show_digest(show), show)))
+    if count(calibration) < MIN_CALIBRATION_WINDOWS or count(set(shows) - calibration) < MIN_FIT_WINDOWS:
+        return [], []
     return (
-        [row for row in rows if row["performance"] not in calibration_shows],
-        [row for row in rows if row["performance"] in calibration_shows],
+        [row for row in rows if row["performance"] not in calibration],
+        [row for row in rows if row["performance"] in calibration],
     )

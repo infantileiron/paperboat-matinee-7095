@@ -27,7 +27,8 @@ def submit_run(payload: StartRun, actor=Depends(require_role("analyst"))):
         if found is None:
             raise HTTPException(404, "Dataset not found")
         run = start_run(conn, payload.dataset_id, payload.options, actor["email"])
-    notify_worker()
+    if run["created"]:
+        notify_worker()
     return run
 
 
